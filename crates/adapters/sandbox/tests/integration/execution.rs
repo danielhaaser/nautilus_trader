@@ -2893,7 +2893,7 @@ async fn test_client_connect_wires_builtin_margin_models(
     *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
 
     let context = create_test_context_with(trader_id, account_id, venue, |config| {
-        config.margin_model = model;
+        config.margin_model = model.map(Into::into);
         config.default_leverage = Decimal::from(5);
     });
 

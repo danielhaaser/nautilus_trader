@@ -22,7 +22,7 @@ use nautilus_execution::{
     models::{fee::FeeModelAny, fill::FillModelAny, latency::LatencyModelAny},
 };
 use nautilus_model::{
-    accounts::margin_model::MarginModelAny,
+    accounts::margin_model::MarginModelHandle,
     enums::{AccountType, BookType, OmsType},
     identifiers::{AccountId, InstrumentId, Venue},
     types::{Currency, Money},
@@ -94,7 +94,7 @@ pub struct SandboxExecutionClientConfig {
         serialize_with = "serialize_margin_model",
         deserialize_with = "deserialize_margin_model"
     )]
-    pub margin_model: Option<MarginModelAny>,
+    pub margin_model: Option<MarginModelHandle>,
     /// The latency model for sandbox matching engines.
     #[serde(
         default,
@@ -263,7 +263,7 @@ where
 }
 
 fn serialize_margin_model<S>(
-    margin_model: &Option<MarginModelAny>,
+    margin_model: &Option<MarginModelHandle>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -277,7 +277,7 @@ where
     }
 }
 
-fn deserialize_margin_model<'de, D>(deserializer: D) -> Result<Option<MarginModelAny>, D::Error>
+fn deserialize_margin_model<'de, D>(deserializer: D) -> Result<Option<MarginModelHandle>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -394,7 +394,7 @@ mod tests {
             toml::from_str::<SandboxExecutionClientConfig>("margin_model = 'custom'");
 
         let config = SandboxExecutionClientConfig {
-            margin_model: Some(MarginModelAny::default()),
+            margin_model: Some(MarginModelHandle::default()),
             ..Default::default()
         };
 
