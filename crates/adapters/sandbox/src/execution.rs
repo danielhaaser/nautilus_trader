@@ -487,7 +487,7 @@ impl SandboxExecutionClient {
 
         if let AccountAny::Margin(margin_account) = &mut account {
             if let Some(model) = &self.config.margin_model {
-                margin_account.set_margin_model(model.clone().into());
+                margin_account.set_margin_model(model.clone());
             }
 
             margin_account.set_default_leverage(self.config.default_leverage);
