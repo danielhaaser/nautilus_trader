@@ -4885,9 +4885,10 @@ impl OrderMatchingEngine {
         if self.market_status == MarketStatus::Open {
             // Process bids before snapshotting asks so cross-side contingencies take effect
             let actions = self.core.iterate_bids();
-            matched_order = self.process_match_actions(actions, match_mode);
+            matched_order = self.process_match_actions(actions, match_mode, aggressor_side);
             let actions = self.core.iterate_asks();
-            matched_order = self.process_match_actions(actions, match_mode) || matched_order;
+            matched_order =
+                self.process_match_actions(actions, match_mode, aggressor_side) || matched_order;
         }
 
         self.maintain_orders_after_match(timestamp_ns, matched_order);
@@ -4917,11 +4918,14 @@ impl OrderMatchingEngine {
         &mut self,
         actions: Vec<MatchAction>,
         match_mode: OrderMatchMode,
+        aggressor_side: AggressorSide,
     ) -> bool {
         let mut matched_order = false;
 
         for action in actions {
-            if !self.should_process_match_action(action, match_mode) {
+            if !self.should_process_match_action(action, match_mode)
+                || self.book_cross_withheld(action, aggressor_side)
+            {
                 continue;
             }
 
@@ -5077,6 +5081,33 @@ impl OrderMatchingEngine {
         }
 
         self.fill_limit_order(client_order_id);
+    }
+
+    /// Whether a resting limit order's fill is withheld because no trade made it
+    /// (`book_cross_fills = false`): outside trade processing every resting limit fill is a book
+    /// cross; inside it, only a trade that could fill the order's side at its limit counts —
+    /// a seller (or no aggressor) at or below a bid's limit, a buyer (or none) at or above an
+    /// ask's. Stops and every fill with `book_cross_fills` on are never withheld.
+    fn book_cross_withheld(&self, action: MatchAction, aggressor_side: AggressorSide) -> bool {
+        if self.config.book_cross_fills {
+            return false;
+        }
+        let MatchAction::FillLimit(client_order_id) = action else {
+            return false;
+        };
+        let Some(order) = self.core.get_order(client_order_id) else {
+            return false;
+        };
+        let (Some(_), Some(last), Some(limit)) =
+            (self.last_trade_size, self.core.last, order.limit_price)
+        else {
+            return true;
+        };
+        let reaches = match order.order_side {
+            OrderSide::Buy => aggressor_side != AggressorSide::Buy && last <= limit,
+            OrderSide::Sell => aggressor_side != AggressorSide::Sell && last >= limit,
+        };
+        !reaches
     }
 
     fn should_process_match_action(&self, action: MatchAction, match_mode: OrderMatchMode) -> bool {

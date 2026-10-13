@@ -222,6 +222,7 @@ pub struct SimulatedExchange {
     frozen_account: bool,
     queue_position: bool,
     order_priority_reset_policy: OrderPriorityResetPolicy,
+    book_cross_fills: bool,
     oto_full_trigger: bool,
     defer_option_settlement: bool,
     price_protection_points: u32,
@@ -320,6 +321,7 @@ impl SimulatedExchange {
             frozen_account: config.frozen_account,
             queue_position: config.queue_position,
             order_priority_reset_policy: config.order_priority_reset_policy,
+            book_cross_fills: config.book_cross_fills,
             oto_full_trigger: config.oto_full_trigger,
             defer_option_settlement: config.defer_option_settlement,
             price_protection_points: config.price_protection_points,
@@ -538,6 +540,7 @@ impl SimulatedExchange {
             .use_market_order_acks(self.use_market_order_acks)
             .queue_position(self.queue_position)
             .order_priority_reset_policy(self.order_priority_reset_policy)
+            .book_cross_fills(self.book_cross_fills)
             .oto_full_trigger(self.oto_full_trigger)
             .defer_option_settlement(self.defer_option_settlement)
             .maybe_price_protection_points(price_protection)
