@@ -345,6 +345,11 @@ pub struct SimulatedVenueConfig {
     /// fill resting orders (`OrderMatchingEngineConfig::book_cross_fills`).
     #[builder(default = true)]
     pub book_cross_fills: bool,
+    /// If the part of a market-type order an `L1_MBP` book's one level could not fill slips one
+    /// price increment; when `false` it is cancelled
+    /// (`OrderMatchingEngineConfig::l1_market_remainder_slips`).
+    #[builder(default = true)]
+    pub l1_market_remainder_slips: bool,
     /// If one-triggers-other orders wait for the parent to fill completely.
     #[builder(default = false)]
     pub oto_full_trigger: bool,
@@ -516,6 +521,11 @@ pub struct BacktestVenueConfig {
     /// fill resting orders (`OrderMatchingEngineConfig::book_cross_fills`).
     #[builder(default = true)]
     book_cross_fills: bool,
+    /// If the part of a market-type order an `L1_MBP` book's one level could not fill slips one
+    /// price increment; when `false` it is cancelled
+    /// (`OrderMatchingEngineConfig::l1_market_remainder_slips`).
+    #[builder(default = true)]
+    l1_market_remainder_slips: bool,
     /// When OTO child orders are released relative to parent fills.
     #[builder(default)]
     oto_trigger_mode: OtoTriggerMode,
@@ -767,6 +777,11 @@ impl BacktestVenueConfig {
     }
 
     #[must_use]
+    pub fn l1_market_remainder_slips(&self) -> bool {
+        self.l1_market_remainder_slips
+    }
+
+    #[must_use]
     pub fn oto_trigger_mode(&self) -> OtoTriggerMode {
         self.oto_trigger_mode
     }
@@ -919,6 +934,7 @@ fn build_simulated_venue(
         .queue_position(config.queue_position())
         .order_priority_reset_policy(config.order_priority_reset_policy())
         .book_cross_fills(config.book_cross_fills())
+        .l1_market_remainder_slips(config.l1_market_remainder_slips())
         .oto_full_trigger(config.oto_trigger_mode() == OtoTriggerMode::Full)
         .price_protection_points(config.price_protection_points())
         .liquidation_enabled(config.liquidation_enabled())
