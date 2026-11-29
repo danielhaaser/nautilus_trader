@@ -131,6 +131,12 @@ impl BacktestExecutionClient {
         }
     }
 
+    /// Returns whether any order event is buffered for [`Self::drain_queued_events`].
+    #[must_use]
+    pub fn has_queued_events(&self) -> bool {
+        !self.queued_events.borrow().is_empty()
+    }
+
     pub(crate) fn order_event_handler(&self) -> Rc<dyn Fn(OrderEventAny)> {
         let queued_events = Rc::clone(&self.queued_events);
         Rc::new(move |event| queued_events.borrow_mut().push(event))

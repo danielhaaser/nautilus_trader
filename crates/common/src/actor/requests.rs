@@ -164,6 +164,54 @@ impl RequestLifecycle {
         Some((DataResponseEnvelope::terminal(id, failure), group.handler))
     }
 
+    /// Returns each completed request's outcome (its failure reason, if it failed), sorted by
+    /// request ID: what a saved backtest carries of the actor's requests, as a completed request
+    /// stays joinable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request is pending, a group is waiting or ready, or a response is
+    /// being handled: none can cross a batch boundary.
+    pub(super) fn export_completed(&self) -> anyhow::Result<Vec<(UUID4, Option<String>)>> {
+        let Self {
+            requests,
+            groups,
+            parents,
+            ready,
+            generation: _, // Rebuilt by setup: scopes no response across a boundary
+            depth,
+        } = self;
+        let pending = requests
+            .values()
+            .filter(|state| matches!(state, RequestState::Pending))
+            .count();
+        anyhow::ensure!(pending == 0, "{pending} pending data request(s)");
+        anyhow::ensure!(
+            groups.is_empty() && parents.is_empty() && ready.is_empty(),
+            "{} data request group(s) not yet answered",
+            groups.len()
+        );
+        anyhow::ensure!(depth.get() == 0, "a data response is being handled");
+        let mut completed: Vec<(UUID4, Option<String>)> = requests
+            .iter()
+            .filter_map(|(id, state)| match state {
+                RequestState::Complete(outcome) => Some((*id, outcome.clone())),
+                RequestState::Pending => None,
+            })
+            .collect();
+        completed.sort_unstable_by_key(|(id, _)| id.to_string());
+        Ok(completed)
+    }
+
+    /// Restores the completed requests [`Self::export_completed`] returned into a lifecycle
+    /// that holds none.
+    pub(super) fn import_completed(&mut self, completed: Vec<(UUID4, Option<String>)>) {
+        self.requests = completed
+            .into_iter()
+            .map(|(id, outcome)| (id, RequestState::Complete(outcome)))
+            .collect();
+    }
+
     pub(super) fn clear(&mut self) -> (Vec<UUID4>, Vec<TypedHandler<DataResponseEnvelope>>) {
         let pending = self
             .requests
@@ -398,5 +446,34 @@ mod tests {
         assert_eq!(*response.correlation_id(), group);
         assert_eq!(response.failure_reason(), None);
         assert!(original.is_pending(&child));
+    }
+
+    #[rstest]
+    fn completed_requests_export_and_import_and_pending_ones_are_refused() {
+        let mut lifecycle = RequestLifecycle::default();
+        let done = UUID4::new();
+        let failed = UUID4::new();
+        lifecycle
+            .requests
+            .insert(done, RequestState::Complete(None));
+        lifecycle
+            .requests
+            .insert(failed, RequestState::Complete(Some("no data".to_string())));
+
+        let exported = lifecycle.export_completed().unwrap();
+        let mut expected = vec![(done, None), (failed, Some("no data".to_string()))];
+        expected.sort_unstable_by_key(|(id, _)| id.to_string());
+        assert_eq!(exported, expected);
+
+        let mut restored = RequestLifecycle::default();
+        restored.import_completed(exported.clone());
+        assert_eq!(restored.export_completed().unwrap(), exported);
+        assert!(!restored.is_pending(&done));
+
+        lifecycle.register(UUID4::new());
+        assert_eq!(
+            lifecycle.export_completed().unwrap_err().to_string(),
+            "1 pending data request(s)"
+        );
     }
 }

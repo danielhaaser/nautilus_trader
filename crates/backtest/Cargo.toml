@@ -106,6 +106,7 @@ nautilus-trading = { workspace = true, features = ["examples"] }
 
 criterion = { workspace = true }
 mimalloc = { workspace = true }
+rmp-serde = { workspace = true }
 rstest = { workspace = true }
 rust_decimal_macros = { workspace = true }
 tempfile = { workspace = true }

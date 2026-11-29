@@ -100,6 +100,27 @@ impl PositionSnapshotFrame {
         }
     }
 
+    /// Returns the frame's position, its bytes if they were encoded, and its replayed closes.
+    pub(super) fn parts(&self) -> (&Position, Option<&Bytes>, Option<&[Position]>) {
+        let Self {
+            position,
+            encoded,
+            replayed_closes,
+        } = self;
+        (position, encoded.get(), replayed_closes.as_deref())
+    }
+
+    /// Builds a frame from [`Self::parts`].
+    pub(super) fn from_parts(
+        position: Position,
+        encoded: Option<Bytes>,
+        replayed_closes: Option<Vec<Position>>,
+    ) -> Self {
+        let mut frame = Self::new(position, encoded);
+        frame.replayed_closes = replayed_closes;
+        frame
+    }
+
     fn encoded(&self) -> anyhow::Result<Bytes> {
         if let Some(encoded) = self.encoded.get() {
             return Ok(encoded.clone());
