@@ -93,6 +93,12 @@ impl OtoCommand {
 
 impl MatchingOrders {
     /// Removes the next command without holding a borrow during matching.
+    /// Returns whether a contingent command is queued for delivery.
+    #[must_use]
+    pub fn has_commands(&self) -> bool {
+        !self.commands.borrow().is_empty()
+    }
+
     pub fn pop_command(&self) -> Option<OtoCommand> {
         self.commands.borrow_mut().pop_front()
     }
