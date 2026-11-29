@@ -370,6 +370,31 @@ impl DataIterator {
         })
     }
 
+    /// Returns the name of the stream holding the row a ready [`peek`](Self::peek) returns, or
+    /// `None` when no row is buffered.
+    ///
+    /// It reads the same selection `peek` reads and polls nothing, so it names the row only
+    /// after a `peek` that returned [`ReplayPoll::Ready`] and before the next mutation.
+    #[must_use]
+    pub fn peek_name(&self) -> Option<&str> {
+        let priority = if let Some(priority) = self.single_priority {
+            let cursor = self.streams.get(&priority)?;
+            if cursor.index >= cursor.data.len() {
+                return None;
+            }
+            priority
+        } else {
+            self.heap.peek()?.priority
+        };
+        self.names.get(&priority).map(String::as_str)
+    }
+
+    /// Returns whether a stream is registered under `name`.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.priorities.contains_key(name)
+    }
+
     /// Consumes an eligible buffered row without polling a source.
     /// Does nothing when blocked, faulted, or exhausted.
     pub fn advance(&mut self) {
