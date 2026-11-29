@@ -40,7 +40,7 @@ use nautilus_core::{
 use nautilus_execution::{
     matching::RestingOrder,
     matching_engine::{
-        OrderMatchingEngine,
+        IterateWork, OrderMatchingEngine,
         config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
@@ -179,7 +179,7 @@ pub struct SimulatedExchange {
     latency_model: Option<LatencyModelHandle>,
     instruments: AHashMap<InstrumentId, InstrumentAny>,
     initial_instruments: AHashMap<InstrumentId, InstrumentAny>,
-    matching_engines: IndexMap<InstrumentId, OrderMatchingEngine>,
+    matching_engines: MatchingEngines,
     last_raw_id: u32,
     /// Registration order of each instrument's matching engine (kept when an instrument is
     /// re-added, as the engine map keeps its position), so expiration processing can visit
@@ -240,6 +240,140 @@ pub struct SimulatedExchange {
     expirations_added: Vec<(UnixNanos, InstrumentId)>,
 }
 
+/// A simulated exchange's matching engines, in registration order, and which of them the walk
+/// after an order must visit.
+///
+/// An engine is **awake** from any mutable access (or its insertion) until an iterate leaves it
+/// with nothing of its own to do ([`OrderMatchingEngine::iterate_work`]); a sleeping engine whose
+/// instrument has an unprocessed expiration keeps an alarm at that instant, which wakes it for the
+/// first walk that reaches it. Mutable access goes only through this type, so a sleeping engine is
+/// exactly as its last iterate left it.
+#[derive(Debug, Default)]
+struct MatchingEngines {
+    engines: IndexMap<InstrumentId, OrderMatchingEngine>,
+    /// The awake engines, by index in the engine order.
+    awake: BTreeSet<usize>,
+    /// Sleeping engines' wake-up instants, `(expiration, index)`. An entry can be stale (the
+    /// engine woke meanwhile); a stale one only wakes an engine whose iterate is then a no-op.
+    alarms: BTreeSet<(UnixNanos, usize)>,
+}
+
+impl MatchingEngines {
+    fn get(&self, instrument_id: &InstrumentId) -> Option<&OrderMatchingEngine> {
+        self.engines.get(instrument_id)
+    }
+
+    /// Returns the engine for `instrument_id` to mutate, waking it.
+    fn get_mut(&mut self, instrument_id: &InstrumentId) -> Option<&mut OrderMatchingEngine> {
+        let (index, _, engine) = self.engines.get_full_mut(instrument_id)?;
+        self.awake.insert(index);
+        Some(engine)
+    }
+
+    /// Returns the engine at `index` in the engine order to mutate, waking it.
+    fn get_index_mut(&mut self, index: usize) -> Option<(&InstrumentId, &mut OrderMatchingEngine)> {
+        let (instrument_id, engine) = self.engines.get_index_mut(index)?;
+        self.awake.insert(index);
+        Some((instrument_id, engine))
+    }
+
+    fn contains_key(&self, instrument_id: &InstrumentId) -> bool {
+        self.engines.contains_key(instrument_id)
+    }
+
+    fn len(&self) -> usize {
+        self.engines.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.engines.is_empty()
+    }
+
+    fn keys(&self) -> indexmap::map::Keys<'_, InstrumentId, OrderMatchingEngine> {
+        self.engines.keys()
+    }
+
+    fn values(&self) -> indexmap::map::Values<'_, InstrumentId, OrderMatchingEngine> {
+        self.engines.values()
+    }
+
+    fn iter(&self) -> indexmap::map::Iter<'_, InstrumentId, OrderMatchingEngine> {
+        self.engines.iter()
+    }
+
+    /// Iterates every engine to mutate, in registration order, waking them all.
+    fn values_mut(&mut self) -> indexmap::map::ValuesMut<'_, InstrumentId, OrderMatchingEngine> {
+        self.awake.extend(0..self.engines.len());
+        self.engines.values_mut()
+    }
+
+    /// Iterates every engine to mutate with its instrument, in registration order, waking them
+    /// all.
+    fn iter_mut(&mut self) -> indexmap::map::IterMut<'_, InstrumentId, OrderMatchingEngine> {
+        self.awake.extend(0..self.engines.len());
+        self.engines.iter_mut()
+    }
+
+    fn insert(&mut self, instrument_id: InstrumentId, engine: OrderMatchingEngine) {
+        let (index, _) = self.engines.insert_full(instrument_id, engine);
+        self.awake.insert(index);
+    }
+
+    /// Wakes every sleeping engine whose alarm `ts_now` has reached.
+    fn ring_alarms(&mut self, ts_now: UnixNanos) {
+        while let Some(&(alarm_ns, index)) = self.alarms.first() {
+            if alarm_ns > ts_now {
+                break;
+            }
+            self.alarms.pop_first();
+            self.awake.insert(index);
+        }
+    }
+
+    /// Returns the first awake engine's index at or after `from`.
+    fn next_awake(&self, from: usize) -> Option<usize> {
+        self.awake.range(from..).next().copied()
+    }
+
+    /// Iterates the engine at `index` with no aggressor, and puts it to sleep if that left it
+    /// with nothing of its own to do.
+    fn iterate_index(&mut self, index: usize, ts_now: UnixNanos) {
+        let Some((_, engine)) = self.engines.get_index_mut(index) else {
+            self.awake.remove(&index);
+            return;
+        };
+        engine.iterate(ts_now, AggressorSide::NoAggressor);
+        match engine.iterate_work(ts_now) {
+            IterateWork::Pending => {}
+            IterateWork::Idle => {
+                self.awake.remove(&index);
+            }
+            IterateWork::IdleUntil(alarm_ns) => {
+                self.awake.remove(&index);
+                self.alarms.insert((alarm_ns, index));
+            }
+        }
+    }
+
+    /// Returns the instrument IDs of the engines the next walk visits before any alarm rings, in
+    /// registration order.
+    fn awake_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.awake
+            .iter()
+            .filter_map(|index| self.engines.get_index(*index).map(|(id, _)| *id))
+            .collect()
+    }
+}
+
+impl std::ops::Index<&InstrumentId> for MatchingEngines {
+    type Output = OrderMatchingEngine;
+
+    fn index(&self, instrument_id: &InstrumentId) -> &Self::Output {
+        &self.engines[instrument_id]
+    }
+}
+
 impl Debug for SimulatedExchange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(SimulatedExchange))
@@ -297,7 +431,7 @@ impl SimulatedExchange {
             latency_model: config.latency_model,
             instruments: AHashMap::new(),
             initial_instruments: AHashMap::new(),
-            matching_engines: IndexMap::new(),
+            matching_engines: MatchingEngines::default(),
             last_raw_id: 0,
             engine_seq: AHashMap::new(),
             next_engine_seq: 0,
@@ -787,14 +921,21 @@ impl SimulatedExchange {
     /// Returns a reference to all matching engines keyed by instrument ID.
     #[must_use]
     pub const fn get_matching_engines(&self) -> &IndexMap<InstrumentId, OrderMatchingEngine> {
-        &self.matching_engines
+        &self.matching_engines.engines
+    }
+
+    /// Returns the order state the venue's matching engines share.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn get_matching_orders(&self) -> &MatchingOrders {
+        &self.matching_orders
     }
 
     /// Returns all order books keyed by instrument ID.
     #[must_use]
     pub fn get_books(&self) -> AHashMap<InstrumentId, OrderBook> {
         let mut books = AHashMap::new();
-        for (instrument_id, matching_engine) in &self.matching_engines {
+        for (instrument_id, matching_engine) in self.matching_engines.iter() {
             books.insert(*instrument_id, matching_engine.get_book().clone());
         }
         books
@@ -1019,15 +1160,68 @@ impl SimulatedExchange {
         self.inflight_queue.iter().map(|c| c.timestamp).max()
     }
 
-    /// Iterates all matching engines so newly submitted orders can match
-    /// against the current market state.
+    /// Iterates the matching engines so newly submitted orders can match against the current
+    /// market state, draining the contingent commands after each.
+    ///
+    /// Visits, in registration order, only the engines whose iterate can change their own state:
+    /// those mutated since an iterate last left them with nothing to do, those it left with work,
+    /// and those whose instrument's expiration `ts_now` has reached; an engine woken during the
+    /// walk (an OTO command for it) is visited in it if it comes later in the order, as the walk
+    /// over every engine would. An engine skipped is one whose iterate would only have purged the
+    /// order state the venue's engines share and drained an empty command queue. The next engine
+    /// visited makes the same purge before it does anything, the purges are idempotent and nothing
+    /// changes the cache in between, so it sees that state as the full walk left it. Where there
+    /// is no next engine (the walk skips the last ones) the walk purges once itself, and a command
+    /// already queued before a sleeping first engine is drained after that engine's purge, as the
+    /// full walk's first step would.
     pub fn iterate_matching_engines(&mut self, ts_now: UnixNanos) {
+        self.matching_engines.ring_alarms(ts_now);
+        let engines = self.matching_engines.len();
+        let mut next = 0;
+        if engines > 0
+            && self.matching_orders.has_commands()
+            && self.matching_engines.next_awake(0) != Some(0)
+        {
+            self.purge_shared_orders();
+            self.drain_oto_commands();
+            next = 1;
+        }
+        while let Some(index) = self.matching_engines.next_awake(next) {
+            self.matching_engines.iterate_index(index, ts_now);
+            self.drain_oto_commands();
+            next = index + 1;
+        }
+        // The full walk's engines after the last one visited would each purge again
+        if next < engines {
+            self.purge_shared_orders();
+        }
+    }
+
+    /// Iterates every matching engine in registration order, draining the contingent commands
+    /// after each: the pin's walk, which [`Self::iterate_matching_engines`] replaces, kept as the
+    /// reference it is tested against. The backtest engine never calls it.
+    #[doc(hidden)]
+    pub fn iterate_every_matching_engine(&mut self, ts_now: UnixNanos) {
         for index in 0..self.matching_engines.len() {
             if let Some((_, engine)) = self.matching_engines.get_index_mut(index) {
                 engine.iterate(ts_now, AggressorSide::NoAggressor);
             }
 
             self.drain_oto_commands();
+        }
+    }
+
+    /// Returns the instrument IDs of the engines the next [`Self::iterate_matching_engines`]
+    /// visits before any alarm rings, in registration order.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn awake_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.matching_engines.awake_instrument_ids()
+    }
+
+    fn purge_shared_orders(&self) {
+        if let Some(engine) = self.matching_engines.values().next() {
+            engine.purge_shared_orders();
         }
     }
 
@@ -1095,7 +1289,7 @@ impl SimulatedExchange {
     fn rebuild_expiration_index(&mut self) {
         self.expirations_pending.clear();
         self.expirations_due.clear();
-        for (instrument_id, matching_engine) in &self.matching_engines {
+        for (instrument_id, matching_engine) in self.matching_engines.iter() {
             if let Some(expiration_ns) = matching_engine.instrument.expiration_ns() {
                 self.expirations_pending
                     .entry(expiration_ns)
@@ -2094,7 +2288,7 @@ impl SimulatedExchange {
                 venue: self.id,
                 base_currency: self.base_currency,
                 instruments: &self.instruments,
-                matching_engines: &self.matching_engines,
+                matching_engines: &self.matching_engines.engines,
                 cache: &cache,
             };
             self.modules
@@ -2155,7 +2349,7 @@ impl SimulatedExchange {
             }
         }
 
-        for (instrument_id, matching_engine) in &mut self.matching_engines {
+        for (instrument_id, matching_engine) in self.matching_engines.iter_mut() {
             matching_engine.reset();
 
             if let Some(instrument) = self.initial_instruments.get(instrument_id) {

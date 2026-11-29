@@ -9497,3 +9497,167 @@ mod spread_price_allocator {
         value * value
     }
 }
+
+/// An engine on `instrument` whose events are collected rather than sent.
+fn iterate_work_engine(
+    instrument: InstrumentAny,
+) -> (OrderMatchingEngine, Rc<RefCell<Vec<OrderEventAny>>>) {
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::new(RefCell::new(Cache::default())),
+        Default::default(),
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&events);
+    engine.set_event_handler(Rc::new(move |event| sink.borrow_mut().push(event)));
+    (engine, events)
+}
+
+/// Everything the engine owns, as a saved state lists it (every field; the order state the
+/// venue's engines share is not the engine's and is left out).
+fn iterate_snapshot(engine: &OrderMatchingEngine) -> String {
+    format!("{:?}", engine.export_state())
+}
+
+#[rstest]
+fn test_iterate_work_idle_engine_iterates_to_no_effect() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, events) = iterate_work_engine(instrument.clone());
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument.id(),
+        Price::from("1000.00"),
+        Price::from("1001.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+    engine.iterate(UnixNanos::from(1), AggressorSide::NoAggressor);
+    assert_eq!(
+        engine.iterate_work(UnixNanos::from(1)),
+        super::IterateWork::Idle
+    );
+
+    let before = iterate_snapshot(&engine);
+    let events_before = events.borrow().len();
+    for ts in [2, 1_000, u64::MAX - 1] {
+        engine.iterate(UnixNanos::from(ts), AggressorSide::NoAggressor);
+        assert_eq!(iterate_snapshot(&engine), before, "iterate at {ts}");
+        assert_eq!(
+            engine.iterate_work(UnixNanos::from(ts)),
+            super::IterateWork::Idle
+        );
+    }
+    assert_eq!(events.borrow().len(), events_before);
+}
+
+#[rstest]
+fn test_iterate_work_pending_with_a_resting_order_or_a_stale_touch() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, _events) = iterate_work_engine(instrument.clone());
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument.id(),
+        Price::from("1000.00"),
+        Price::from("1001.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+    engine.iterate(UnixNanos::from(1), AggressorSide::NoAggressor);
+
+    // A core touch the book no longer shows is work: the iterate restores it
+    engine.core.bid = Some(Price::from("999.00"));
+    assert_eq!(
+        engine.iterate_work(UnixNanos::from(1)),
+        super::IterateWork::Pending
+    );
+    engine.iterate(UnixNanos::from(2), AggressorSide::NoAggressor);
+    assert_eq!(engine.core.bid, Some(Price::from("1000.00")));
+    assert_eq!(
+        engine.iterate_work(UnixNanos::from(2)),
+        super::IterateWork::Idle
+    );
+
+    // A resting order is work
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("999.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    engine.iterate(UnixNanos::from(3), AggressorSide::NoAggressor);
+    assert!(engine.order_exists(order.client_order_id()));
+    assert_eq!(
+        engine.iterate_work(UnixNanos::from(3)),
+        super::IterateWork::Pending
+    );
+}
+
+#[rstest]
+fn test_iterate_work_idle_until_expiration_then_idle_pending_resolution() {
+    let instrument =
+        InstrumentAny::BinaryOption(nautilus_model::instruments::stubs::binary_option());
+    let expiration_ns = instrument.expiration_ns().unwrap();
+    let (mut engine, events) = iterate_work_engine(instrument.clone());
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument.id(),
+        Price::from("0.400"),
+        Price::from("0.600"),
+        Quantity::from("10.00"),
+        Quantity::from("10.00"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+    engine.iterate(UnixNanos::from(1), AggressorSide::NoAggressor);
+    assert_eq!(
+        engine.iterate_work(UnixNanos::from(1)),
+        super::IterateWork::IdleUntil(expiration_ns)
+    );
+
+    // Before the expiration an iterate is a no-op
+    let before = iterate_snapshot(&engine);
+    engine.iterate(
+        UnixNanos::from(expiration_ns.as_u64() - 1),
+        AggressorSide::NoAggressor,
+    );
+    assert_eq!(iterate_snapshot(&engine), before);
+
+    // At it the binary option enters pending resolution, after which iterates are no-ops
+    engine.iterate(expiration_ns, AggressorSide::NoAggressor);
+    assert_ne!(iterate_snapshot(&engine), before);
+    assert!(engine.pending_resolution.is_some());
+    assert_eq!(
+        engine.market_status,
+        nautilus_model::enums::MarketStatus::Closed
+    );
+    assert_eq!(engine.iterate_work(expiration_ns), super::IterateWork::Idle);
+    let pending = iterate_snapshot(&engine);
+    let events_pending = events.borrow().len();
+    engine.iterate(
+        UnixNanos::from(expiration_ns.as_u64() + 1),
+        AggressorSide::NoAggressor,
+    );
+    assert_eq!(iterate_snapshot(&engine), pending);
+    assert_eq!(events.borrow().len(), events_pending);
+
+    // The close settles it
+    engine.process_instrument_close(nautilus_model::data::InstrumentClose::new(
+        instrument.id(),
+        Price::from("1.000"),
+        nautilus_model::enums::InstrumentCloseType::ContractExpired,
+        expiration_ns,
+        expiration_ns,
+    ));
+    assert!(engine.is_expiration_processed());
+    assert_eq!(engine.iterate_work(expiration_ns), super::IterateWork::Idle);
+}

@@ -193,6 +193,25 @@ struct QueueCut {
     cuts: Vec<(ClientOrderId, QuantityRaw)>,
 }
 
+/// What a later [`OrderMatchingEngine::iterate`] with no aggressor would do to an engine that
+/// nothing mutates in between, as [`OrderMatchingEngine::iterate_work`] reports it.
+///
+/// It judges the state the engine owns. The order state a venue's engines share
+/// ([`orders::MatchingOrders`]) is purged by every iterate whatever the engine holds, so the
+/// caller that skips an iterate owns that purge ([`OrderMatchingEngine::purge_shared_orders`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterateWork {
+    /// The next iterate may change the engine or emit events: it holds orders, post-match work, a
+    /// tracked fill, a price override or close, a trade to queue against, or a reached
+    /// expiration that is not yet settled.
+    Pending,
+    /// Every later iterate is a no-op on the engine's own state, whatever its timestamp.
+    Idle,
+    /// Every later iterate before this instant is a no-op on the engine's own state; one at or
+    /// after it reaches the instrument's unprocessed expiration.
+    IdleUntil(UnixNanos),
+}
+
 impl OrderMatchingEngine {
     /// Creates a new [`OrderMatchingEngine`] instance.
     #[expect(clippy::too_many_arguments)]
@@ -3009,6 +3028,74 @@ impl OrderMatchingEngine {
 
     fn requires_pending_resolution(&self) -> bool {
         matches!(self.instrument, InstrumentAny::BinaryOption(_))
+    }
+
+    /// Returns what a later [`Self::iterate`] with no aggressor would do to the engine's own
+    /// state if nothing mutates the engine first, judged at `ts_now` (the instant of the iterate
+    /// that just ran).
+    ///
+    /// [`IterateWork::Idle`] (or [`IterateWork::IdleUntil`] before its instant) means such an
+    /// iterate changes no field the engine owns, emits no event, logs nothing and draws no
+    /// fill-model random number; what it still does is purge the order state the venue's engines
+    /// share, which [`Self::purge_shared_orders`] does alone:
+    /// - no order rests in the core and no post-match order is tracked, so the GTD expiry, the
+    ///   bid and ask passes and the per-order pass find nothing;
+    /// - no fill is tracked, so the fill purge removes nothing;
+    /// - no trade size is held, so the trade queue pass returns at once;
+    /// - no bid/ask/last override is pending, and the core's bid and ask already equal the book's
+    ///   best prices (raw value and precision), so the opening refresh (either book type) and the
+    ///   closing restore assign what is already there;
+    /// - no instrument close is held, and the expiration check returns before acting: expiration
+    ///   processed, option settlement failed, the expiration not yet reached (`IdleUntil`), or a
+    ///   binary option already pending resolution (re-entering it returns at once).
+    #[must_use]
+    pub fn iterate_work(&self, ts_now: UnixNanos) -> IterateWork {
+        let same_price = |core: Option<Price>, book: Option<Price>| match (core, book) {
+            (None, None) => true,
+            (Some(core), Some(book)) => {
+                core.raw() == book.raw() && core.precision == book.precision
+            }
+            _ => false,
+        };
+        let quiet = self.core.iter_orders().next().is_none()
+            && self.post_match_order_ids.is_empty()
+            && self.pending_fills.is_empty()
+            && self.last_trade_size.is_none()
+            && self.target_bid.is_none()
+            && self.target_ask.is_none()
+            && self.target_last.is_none()
+            && self.instrument_close.is_none()
+            && same_price(self.core.bid, self.book.best_bid_price())
+            && same_price(self.core.ask, self.book.best_ask_price());
+
+        if !quiet {
+            return IterateWork::Pending;
+        }
+
+        if self.expiration_processed || self.option_settlement_failed {
+            return IterateWork::Idle;
+        }
+
+        match self.instrument.expiration_ns() {
+            None => IterateWork::Idle,
+            Some(expiration_ns) if expiration_ns == UnixNanos::default() => IterateWork::Idle,
+            Some(expiration_ns) if ts_now < expiration_ns => IterateWork::IdleUntil(expiration_ns),
+            Some(_) if self.pending_resolution.is_some() && self.requires_pending_resolution() => {
+                IterateWork::Idle
+            }
+            Some(_) => IterateWork::Pending,
+        }
+    }
+
+    /// Purges the order state the venue's engines share of what the cache shows applied or
+    /// closed: the purges every [`Self::iterate`] makes at its start and end, without the
+    /// engine's own fill purge. For a venue that skips an idle engine's iterate
+    /// ([`Self::iterate_work`]) and must leave the shared state as that iterate would have.
+    pub fn purge_shared_orders(&self) {
+        self.purge_closed_cached_filled_qty();
+        self.purge_applied_updates();
+        self.purge_applied_rejections();
+        self.purge_applied_oto_terminals();
     }
 
     fn cancel_open_orders_for_expiration(&mut self, excluded: &[ClientOrderId]) {
