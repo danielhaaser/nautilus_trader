@@ -81,6 +81,8 @@ use crate::{
     },
 };
 
+pub mod state;
+
 /// Represents commands with simulated network latency in a min-heap priority queue.
 /// The commands are ordered by timestamp for FIFO processing, with the
 /// earliest timestamp having the highest priority in the queue.
@@ -227,6 +229,15 @@ pub struct SimulatedExchange {
     liquidation_enabled: bool,
     liquidation_trigger_ratio: f64,
     liquidation_cancel_open_orders: bool,
+    /// What the venue's setup registered, recorded when the replay starts
+    /// ([`Self::mark_setup_complete`]): a saved state names what changed since.
+    setup: Option<state::SetupMark>,
+    /// The latest instant [`Self::process_instrument_expirations`] processed: every expiration
+    /// at or before it has left `expirations_pending`.
+    expirations_processed_ns: Option<UnixNanos>,
+    /// The expirations added to `expirations_pending` once the replay started (setup's are
+    /// rebuilt by a resume's setup).
+    expirations_added: Vec<(UnixNanos, InstrumentId)>,
 }
 
 impl Debug for SimulatedExchange {
@@ -328,6 +339,9 @@ impl SimulatedExchange {
             liquidation_enabled: config.liquidation_enabled,
             liquidation_trigger_ratio: config.liquidation_trigger_ratio,
             liquidation_cancel_open_orders: config.liquidation_cancel_open_orders,
+            setup: None,
+            expirations_processed_ns: None,
+            expirations_added: Vec::new(),
         };
         exchange.refresh_event_handlers();
         Ok(exchange)
@@ -601,6 +615,37 @@ impl SimulatedExchange {
             anyhow::bail!("Cash account cannot trade futures or perpetuals")
         }
 
+        let instrument_id = instrument.id();
+        let raw_id = self
+            .last_raw_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("matching engine raw ID exhausted at u32::MAX"))?;
+        self.last_raw_id = raw_id;
+        let matching_engine = self.build_matching_engine(instrument.clone(), raw_id);
+        self.instruments.insert(instrument_id, instrument);
+        let expiration_ns = matching_engine.instrument.expiration_ns();
+        self.matching_engines.insert(instrument_id, matching_engine);
+        if !self.engine_seq.contains_key(&instrument_id) {
+            self.engine_seq.insert(instrument_id, self.next_engine_seq);
+            self.next_engine_seq += 1;
+        }
+        if let Some(expiration_ns) = expiration_ns {
+            self.expirations_pending
+                .entry(expiration_ns)
+                .or_default()
+                .push(instrument_id);
+            if self.setup.is_some() {
+                self.expirations_added.push((expiration_ns, instrument_id));
+            }
+        }
+
+        log::info!("Added instrument {instrument_id} and created matching engine");
+        Ok(())
+    }
+
+    /// Builds the matching engine for `instrument` under `raw_id`, wired to the venue as
+    /// [`Self::add_instrument`] wires it.
+    fn build_matching_engine(&self, instrument: InstrumentAny, raw_id: u32) -> OrderMatchingEngine {
         let price_protection = if self.price_protection_points == 0 {
             None
         } else {
@@ -627,14 +672,8 @@ impl SimulatedExchange {
             .defer_option_settlement(self.defer_option_settlement)
             .maybe_price_protection_points(price_protection)
             .build();
-        let instrument_id = instrument.id();
-        let raw_id = self
-            .last_raw_id
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("matching engine raw ID exhausted at u32::MAX"))?;
-        self.last_raw_id = raw_id;
         let mut matching_engine = OrderMatchingEngine::new(
-            instrument.clone(),
+            instrument,
             raw_id,
             self.fill_model.clone(),
             self.fee_model.clone(),
@@ -649,24 +688,9 @@ impl SimulatedExchange {
         if let Some(handler) = self.engine_event_handler() {
             matching_engine.set_event_handler(handler);
         }
-        self.instruments.insert(instrument_id, instrument);
         matching_engine.set_inflight_orders(self.inflight_orders.clone());
         matching_engine.set_matching_orders(self.matching_orders.clone());
-        let expiration_ns = matching_engine.instrument.expiration_ns();
-        self.matching_engines.insert(instrument_id, matching_engine);
-        if !self.engine_seq.contains_key(&instrument_id) {
-            self.engine_seq.insert(instrument_id, self.next_engine_seq);
-            self.next_engine_seq += 1;
-        }
-        if let Some(expiration_ns) = expiration_ns {
-            self.expirations_pending
-                .entry(expiration_ns)
-                .or_default()
-                .push(instrument_id);
-        }
-
-        log::info!("Added instrument {instrument_id} and created matching engine");
-        Ok(())
+        matching_engine
     }
 
     /// Applies replay definitions using the existing matching engine lifecycle.
@@ -1019,6 +1043,7 @@ impl SimulatedExchange {
     /// Panics if an instrument indexed as due has no matching engine, which the index's own
     /// bookkeeping rules out.
     pub fn process_instrument_expirations(&mut self, ts_now: UnixNanos) {
+        self.expirations_processed_ns = self.expirations_processed_ns.max(Some(ts_now));
         let reached = match ts_now.as_u64().checked_add(1) {
             Some(next) => {
                 let later = self.expirations_pending.split_off(&UnixNanos::from(next));
@@ -2144,6 +2169,8 @@ impl SimulatedExchange {
             }
         }
         self.rebuild_expiration_index();
+        self.expirations_processed_ns = None;
+        self.expirations_added.clear();
 
         self.pending_funding_rates.clear();
         self.funding_settlements.clear();

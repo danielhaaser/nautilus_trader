@@ -117,6 +117,77 @@ impl MatchingOrders {
     }
 }
 
+/// A venue's shared [`MatchingOrders`] as plain data, for saving a backtest at a batch boundary
+/// and resuming it in another process. Every collection keeps its order.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatchingOrdersState {
+    /// The updates pending per order.
+    pub pending_updates: IndexMap<ClientOrderId, Vec<OrderUpdated>>,
+    /// The filled quantity cached per order.
+    pub cached_filled_qty: IndexMap<ClientOrderId, Quantity>,
+    /// The OTO children pending their parent.
+    pub pending_oto_order_ids: IndexSet<ClientOrderId>,
+    /// The OTO children released.
+    pub released_oto_order_ids: IndexSet<ClientOrderId>,
+    /// The rejected OTO parents.
+    pub rejected_oto_parent_ids: IndexSet<ClientOrderId>,
+    /// The OTO children closed.
+    pub closed_oto_order_ids: IndexSet<ClientOrderId>,
+}
+
+impl MatchingOrders {
+    /// Returns the shared order state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a contingent command is queued: the venue drains them before its next
+    /// input, so one queued means the venue is not at a boundary.
+    pub fn export_state(&self) -> anyhow::Result<MatchingOrdersState> {
+        let Self {
+            pending_updates,
+            cached_filled_qty,
+            pending_oto_order_ids,
+            released_oto_order_ids,
+            rejected_oto_parent_ids,
+            closed_oto_order_ids,
+            commands,
+        } = self;
+        anyhow::ensure!(
+            commands.borrow().is_empty(),
+            "{} contingent command(s) are queued between matching engines: not at a boundary",
+            commands.borrow().len()
+        );
+        Ok(MatchingOrdersState {
+            pending_updates: pending_updates.borrow().clone(),
+            cached_filled_qty: cached_filled_qty.borrow().clone(),
+            pending_oto_order_ids: pending_oto_order_ids.borrow().clone(),
+            released_oto_order_ids: released_oto_order_ids.borrow().clone(),
+            rejected_oto_parent_ids: rejected_oto_parent_ids.borrow().clone(),
+            closed_oto_order_ids: closed_oto_order_ids.borrow().clone(),
+        })
+    }
+
+    /// Overwrites the shared order state with `state`, in place: every engine holding a clone of
+    /// this instance sees it.
+    pub fn import_state(&self, state: MatchingOrdersState) {
+        let MatchingOrdersState {
+            pending_updates,
+            cached_filled_qty,
+            pending_oto_order_ids,
+            released_oto_order_ids,
+            rejected_oto_parent_ids,
+            closed_oto_order_ids,
+        } = state;
+        *self.pending_updates.borrow_mut() = pending_updates;
+        *self.cached_filled_qty.borrow_mut() = cached_filled_qty;
+        *self.pending_oto_order_ids.borrow_mut() = pending_oto_order_ids;
+        *self.released_oto_order_ids.borrow_mut() = released_oto_order_ids;
+        *self.rejected_oto_parent_ids.borrow_mut() = rejected_oto_parent_ids;
+        *self.closed_oto_order_ids.borrow_mut() = closed_oto_order_ids;
+        self.commands.borrow_mut().clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_model::{

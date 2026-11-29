@@ -20,6 +20,7 @@ pub mod ids_generator;
 pub mod inflight;
 pub mod orders;
 pub mod outbound;
+pub mod state;
 
 mod settlement;
 mod spread;

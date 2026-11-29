@@ -5683,6 +5683,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "pyo3",
  "pyo3-stub-gen",
+ "rmp-serde",
  "rstest",
  "rust_decimal",
  "rust_decimal_macros",
@@ -7111,6 +7112,7 @@ name = "nautilus-risk"
 version = "0.68.0"
 dependencies = [
  "ahash",
+ "anyhow",
  "bon",
  "indexmap 2.14.2",
  "log",
