@@ -59,6 +59,9 @@ const EXPIRY: u64 = BASE + 2_005;
 /// The untraded third market's expiration: its engine settles with nothing open, and its book
 /// keeps updating after.
 const IDLE_EXPIRY: u64 = BASE + 1_505;
+/// The fourth market is registered between the first two batches, as a market that lists
+/// mid-run is, and expires just after the fifth boundary.
+const LATE_EXPIRY: u64 = BASE + 3_005;
 const REPEAT_NS: u64 = 53;
 const HOST_ALERT: &str = "host-alert";
 const CUT_FILL: &str = "cut-fill-";
@@ -106,7 +109,9 @@ impl ResumeWorkload {
     }
 
     fn live(&self, instrument_id: InstrumentId) -> bool {
-        self.clock().timestamp_ns().as_u64() < EXPIRY - 100 || instrument_id == self.instruments[0]
+        self.clock().timestamp_ns().as_u64() < EXPIRY - 100
+            || instrument_id == self.instruments[0]
+            || instrument_id == late_instrument_id()
     }
 
     fn limit(&mut self, instrument_id: InstrumentId, side: OrderSide, price: Price, qty: &str) {
@@ -356,6 +361,11 @@ impl DataActor for ResumeWorkload {
         if name.starts_with(CUT_FILL) {
             // Reaches the venue a nanosecond before the cut; its fill reaches the node after
             self.market(self.instruments[0], OrderSide::Buy, "1");
+            // Once the late market is registered, a bid resting at its touch until it expires
+            let late = late_instrument_id();
+            if self.cache().instrument(&late).is_some() {
+                self.limit(late, OrderSide::Buy, Price::from("4300.00"), "1");
+            }
             return Ok(());
         }
 
@@ -567,8 +577,41 @@ fn workload_data(instruments: [InstrumentId; 2]) -> Vec<Data> {
             ts,
         ));
     }
+    // The late market: its book from just after its registration to just before its expiration
+    let late = late_instrument_id();
+    let listed = BASE + BATCH_NS + 1;
+    data.push(delta(
+        late,
+        BookAction::Add,
+        OrderSide::Buy,
+        "4300.00",
+        10,
+        listed,
+    ));
+    data.push(delta(
+        late,
+        BookAction::Add,
+        OrderSide::Sell,
+        "4300.05",
+        10,
+        listed,
+    ));
+    for step in 1..((LATE_EXPIRY - 50 - listed) / 30) {
+        data.push(delta(
+            late,
+            BookAction::Update,
+            OrderSide::Sell,
+            "4300.05",
+            5 + step % 9,
+            listed + step * 30,
+        ));
+    }
     data.sort_by_key(nautilus_model::data::HasTsInit::ts_init);
     data
+}
+
+fn late_instrument_id() -> InstrumentId {
+    InstrumentId::from("ESU22.GLBX")
 }
 
 /// The data of each batch, and each batch's end.
@@ -690,6 +733,20 @@ fn setup(idle: usize, memory: Memory, log: Vec<String>) -> Rig {
         memory,
         log,
     }
+}
+
+/// Runs batch `index`, first registering the late market when it is the second batch: the
+/// uninterrupted run and every resumed one register it at the same place.
+fn run_indexed(engine: &mut BacktestEngine, batches: &[(Vec<Data>, u64)], index: usize) {
+    if index == 1 {
+        engine
+            .add_instrument(&InstrumentAny::FuturesContract(future(
+                "ESU22",
+                LATE_EXPIRY,
+            )))
+            .unwrap();
+    }
+    run_batch(engine, &batches[index], batch_start(batches, index));
 }
 
 fn run_batch(engine: &mut BacktestEngine, batch: &(Vec<Data>, u64), start: u64) {
@@ -826,11 +883,7 @@ fn uninterrupted(idle: usize) -> Outcome {
     let batches = batches(&data);
     let mut rig = setup(idle, Memory::default(), Vec::new());
     for index in 0..batches.len() {
-        run_batch(
-            &mut rig.engine,
-            &batches[index],
-            batch_start(&batches, index),
-        );
+        run_indexed(&mut rig.engine, &batches, index);
     }
     finish(rig)
 }
@@ -857,6 +910,10 @@ struct Crossing {
     shared_orders: usize,
     /// Orders with a modify or cancel awaiting its outcome.
     pending_orders: usize,
+    /// Instruments registered once the replay had started.
+    added_instruments: usize,
+    /// Expiration alerts armed once the replay had started.
+    alerts_armed: usize,
 }
 
 /// How a save at one boundary went.
@@ -875,11 +932,7 @@ fn resumed(idle: usize, boundary: usize, via_msgpack: bool) -> (Outcome, Saved) 
     let batches = batches(&data);
     let mut rig = setup(idle, Memory::default(), Vec::new());
     for index in 0..boundary {
-        run_batch(
-            &mut rig.engine,
-            &batches[index],
-            batch_start(&batches, index),
-        );
+        run_indexed(&mut rig.engine, &batches, index);
     }
     let started = Instant::now();
     let state = rig.engine.export_state().unwrap();
@@ -916,6 +969,8 @@ fn resumed(idle: usize, boundary: usize, via_msgpack: bool) -> (Outcome, Saved) 
                 )
             })
             .count(),
+        added_instruments: venue.added_instruments.len(),
+        alerts_armed: state.expiration_alerts_armed.len(),
     };
     let memory = rig.memory.borrow().clone();
     let log = rig.log.borrow().clone();
@@ -950,11 +1005,7 @@ fn resumed(idle: usize, boundary: usize, via_msgpack: bool) -> (Outcome, Saved) 
     }
 
     for index in boundary..batches.len() {
-        run_batch(
-            &mut rig.engine,
-            &batches[index],
-            batch_start(&batches, index),
-        );
+        run_indexed(&mut rig.engine, &batches, index);
     }
     (
         finish(rig),
@@ -1068,6 +1119,8 @@ fn test_resume_at_every_boundary_gives_the_uninterrupted_run() {
                 crossed.pending_fills += c.pending_fills;
                 crossed.shared_orders += c.shared_orders;
                 crossed.pending_orders += c.pending_orders;
+                crossed.added_instruments += c.added_instruments;
+                crossed.alerts_armed += c.alerts_armed;
             }
         }
     }
@@ -1080,6 +1133,16 @@ fn test_resume_at_every_boundary_gives_the_uninterrupted_run() {
     assert!(crossed.pending_fills > 0, "{crossed:?}");
     assert!(crossed.shared_orders > 0, "{crossed:?}");
     assert!(crossed.pending_orders > 0, "{crossed:?}");
+    // A market registered once the replay had started crossed with its engine, and its
+    // expiration alert, armed after setup's, was still to fire
+    assert!(crossed.added_instruments > 0, "{crossed:?}");
+    assert!(crossed.alerts_armed > 0, "{crossed:?}");
+    let late_orders = reference
+        .log
+        .iter()
+        .filter(|line| line.contains(" Accepted ") && line.contains("venue_order=GLBX-4-"))
+        .count();
+    assert!(late_orders > 0, "no order rested on the late market");
     assert!(
         crossed.saved_engines > 0 && crossed.timers > 0,
         "{crossed:?}"
