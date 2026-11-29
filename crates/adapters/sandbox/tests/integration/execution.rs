@@ -13076,3 +13076,163 @@ fn test_venue_clock_hold_rejects_a_post_only_bid_a_late_delta_crosses(
 
     context.client.stop().unwrap();
 }
+
+/// The model's event legs hold each order event the venue emits on its way back to the node:
+/// the acceptance waits its ack leg on the client's outbound alert, a submitted event (the node's
+/// own) goes at once, and stopping delivers whatever is still held, since the venue has applied it.
+#[rstest]
+fn test_event_latency_holds_venue_events_until_their_release(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+) {
+    const ACK_NS: u64 = 2_000;
+    const FILL_NS: u64 = 7_000;
+
+    let latency = LatencyModelAny::Static(
+        StaticLatencyModel::new(
+            DurationNanos::ZERO,
+            DurationNanos::ZERO,
+            DurationNanos::ZERO,
+            DurationNanos::ZERO,
+        )
+        .with_event_latency(DurationNanos::new(FILL_NS), DurationNanos::new(ACK_NS)),
+    );
+    let (mut context, mut rx) =
+        setup_channel_context(trader_id, account_id, venue, &instrument, Some(latency));
+    let alert_name = format!("{}-sandbox-outbound-alert", context.client.client_id());
+
+    let ts = context.test_clock.borrow().timestamp_ns();
+    let order = resting_limit(&instrument, "O-EVENT-LATENCY-1", "100.00", ts);
+    submit_to_client(&context, trader_id, &order);
+    let kinds: Vec<&str> = apply_order_events_from_channel(&context.cache, &mut rx)
+        .iter()
+        .map(order_event_kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["submitted"],
+        "the acceptance must wait for its ack leg: {kinds:?}",
+    );
+    assert_eq!(
+        context.test_clock.borrow().next_time_ns(&alert_name),
+        Some(UnixNanos::from(*ts + ACK_NS)),
+    );
+
+    assert_eq!(
+        advance_and_fire(&context.test_clock, UnixNanos::from(*ts + ACK_NS - 1)),
+        0
+    );
+    assert!(drain_order_events(&mut rx).is_empty());
+    assert_eq!(
+        advance_and_fire(&context.test_clock, UnixNanos::from(*ts + ACK_NS)),
+        1
+    );
+    let kinds: Vec<&str> = apply_order_events_from_channel(&context.cache, &mut rx)
+        .iter()
+        .map(order_event_kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["accepted"],
+        "released at its ack leg: {kinds:?}"
+    );
+    assert_eq!(cached_status(&context.cache, &order), OrderStatus::Accepted);
+    assert_eq!(
+        context.test_clock.borrow().next_time_ns(&alert_name),
+        None,
+        "nothing left held, so nothing armed",
+    );
+
+    // Held at stop: delivered then, not lost
+    let ts = context.test_clock.borrow().timestamp_ns();
+    let second = resting_limit(&instrument, "O-EVENT-LATENCY-2", "100.00", ts);
+    submit_to_client(&context, trader_id, &second);
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+    context.client.stop().unwrap();
+    let kinds: Vec<&str> = apply_order_events_from_channel(&context.cache, &mut rx)
+        .iter()
+        .map(order_event_kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["accepted"],
+        "stop delivers the held acceptance: {kinds:?}"
+    );
+    assert_eq!(
+        context.test_clock.borrow().next_time_ns(&alert_name),
+        None,
+        "stop cancels the outbound alert",
+    );
+}
+
+/// A submit still on its command leg at stop is rejected, and the rejection is delivered at stop
+/// with the events already held: it takes the ack leg like any rejection, so stop must release
+/// it too and leave no outbound alert armed.
+#[rstest]
+fn test_event_latency_delivers_a_stop_rejection_at_stop(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+) {
+    const LEG_NS: u64 = 5_000;
+    const ACK_NS: u64 = 2_000;
+    const FILL_NS: u64 = 7_000;
+
+    let latency = LatencyModelAny::Static(
+        StaticLatencyModel::new(
+            DurationNanos::ZERO,
+            DurationNanos::new(LEG_NS),
+            DurationNanos::new(LEG_NS),
+            DurationNanos::new(LEG_NS),
+        )
+        .with_event_latency(DurationNanos::new(FILL_NS), DurationNanos::new(ACK_NS)),
+    );
+    let (mut context, mut rx) =
+        setup_channel_context(trader_id, account_id, venue, &instrument, Some(latency));
+    let alert_name = format!("{}-sandbox-outbound-alert", context.client.client_id());
+
+    // The first order reaches the venue, and its acceptance is held on the ack leg
+    let ts = context.test_clock.borrow().timestamp_ns();
+    let first = resting_limit(&instrument, "O-STOP-EVENT-1", "100.00", ts);
+    submit_to_client(&context, trader_id, &first);
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+    let _ = advance_and_fire(&context.test_clock, UnixNanos::from(*ts + LEG_NS));
+    assert!(
+        apply_order_events_from_channel(&context.cache, &mut rx).is_empty(),
+        "the acceptance waits for its ack leg",
+    );
+
+    // The second is still on its way to the venue when the client stops
+    let ts = context.test_clock.borrow().timestamp_ns();
+    let second = resting_limit(&instrument, "O-STOP-EVENT-2", "100.00", ts);
+    submit_to_client(&context, trader_id, &second);
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+
+    context.client.stop().unwrap();
+
+    let events = apply_order_events_from_channel(&context.cache, &mut rx);
+    let kinds: Vec<(String, &str)> = events
+        .iter()
+        .map(|event| (event.client_order_id().to_string(), order_event_kind(event)))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("O-STOP-EVENT-1".to_string(), "accepted"),
+            ("O-STOP-EVENT-2".to_string(), "rejected"),
+        ],
+        "stop delivers the held acceptance, then the rejection of the submit it discarded",
+    );
+    assert_eq!(
+        cached_status(&context.cache, &second),
+        OrderStatus::Rejected
+    );
+    assert_eq!(
+        context.test_clock.borrow().next_time_ns(&alert_name),
+        None,
+        "nothing is left held, so stop leaves no outbound alert armed",
+    );
+}

@@ -19,6 +19,7 @@ pub mod config;
 pub mod ids_generator;
 pub mod inflight;
 pub mod orders;
+pub mod outbound;
 
 mod settlement;
 mod spread;

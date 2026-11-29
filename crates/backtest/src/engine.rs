@@ -1290,18 +1290,30 @@ impl BacktestEngine {
         // Drain first so latency-deferred commands reach venue inflight queues
         self.drain_command_queues()?;
 
-        // Advance the clock to the latest inflight arrival; otherwise commands deferred
-        // by a LatencyModel sit past ts_now and never settle.
-        if let Some(max_inflight_ts) = self.max_inflight_command_ts()
-            && max_inflight_ts > ts_now
-        {
-            ts_now = max_inflight_ts;
-            let clocks = self.collect_all_clocks();
-            Self::set_all_clocks_time(&clocks, ts_now);
-        }
+        // Advance the clock to the latest inflight arrival, or the latest release of an order
+        // event the venue holds; otherwise commands and events deferred by a LatencyModel sit
+        // past ts_now and never settle.
+        // A command applied there can leave its order events held later still, so repeat until
+        // nothing is held past the clock.
+        loop {
+            if let Some(max_inflight_ts) = self.max_inflight_command_ts()
+                && max_inflight_ts > ts_now
+            {
+                ts_now = max_inflight_ts;
+                let clocks = self.collect_all_clocks();
+                Self::set_all_clocks_time(&clocks, ts_now);
+            }
 
-        self.settle_venues(ts_now, SettlementScope::All)?;
-        self.settle_expired_option_variations(ts_now)?;
+            self.settle_venues(ts_now, SettlementScope::All)?;
+            self.settle_expired_option_variations(ts_now)?;
+
+            if self
+                .max_inflight_command_ts()
+                .is_none_or(|max_inflight_ts| max_inflight_ts <= ts_now)
+            {
+                break;
+            }
+        }
 
         for strategy_id in self.running_strategy_ids() {
             log::error!(
@@ -2266,7 +2278,14 @@ impl BacktestEngine {
     fn max_inflight_command_ts(&self) -> Option<UnixNanos> {
         self.venues
             .values()
-            .filter_map(|v| v.borrow().max_inflight_command_ts())
+            .flat_map(|v| {
+                let exchange = v.borrow();
+                [
+                    exchange.max_inflight_command_ts(),
+                    exchange.max_outbound_event_ts(),
+                ]
+            })
+            .flatten()
             .max()
     }
 
@@ -5259,6 +5278,96 @@ mod tests {
             } else {
                 6
             })
+        );
+    }
+
+    /// A market that settles while a fill is still on the latency model's event leg: the engine
+    /// waits for fills to reach the cached position before it settles (rc9), so the settlement
+    /// comes at the fill's release instant and closes the position. Without the event leg the
+    /// fill is there at once and the close settles it at its own instant.
+    #[rstest]
+    #[case::held_fill(Some((7, 2)), 8)]
+    #[case::no_event_leg(None, 3)]
+    fn test_event_latency_settlement_waits_for_a_held_fill(
+        #[case] event_legs: Option<(u64, u64)>,
+        #[case] settled_ns: u64,
+    ) {
+        let binary_option = replay_binary_option(30, "0.01");
+        let instrument = InstrumentAny::BinaryOption(binary_option);
+        let id = instrument.id();
+        let mut engine = engine_with_quoted_instrument(&instrument);
+        let exchange = Rc::clone(&engine.venues[&id.venue]);
+        let mut latency = StaticLatencyModel::new(
+            DurationNanos::default(),
+            DurationNanos::default(),
+            DurationNanos::default(),
+            DurationNanos::default(),
+        );
+        if let Some((fill, ack)) = event_legs {
+            latency = latency.with_event_latency(DurationNanos::new(fill), DurationNanos::new(ack));
+        }
+        exchange
+            .borrow_mut()
+            .set_latency_model(LatencyModelHandle::new(latency));
+
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(engine.trader_id())
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .build();
+        let cache = engine.kernel.cache();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        send_execution_command(TradingCommand::SubmitOrder(create_submit_order_command(
+            &order,
+        )));
+        engine.drain_command_queues().unwrap();
+
+        // The order fills at the venue at 1, and the market closes at 3
+        let data = vec![
+            Data::Quote(QuoteTick::new(
+                id,
+                Price::from("0.50"),
+                Price::from("0.50"),
+                Quantity::from("1.000"),
+                Quantity::from("1.000"),
+                1.into(),
+                1.into(),
+            )),
+            Data::InstrumentClose(InstrumentClose::new(
+                id,
+                Price::from("1.00"),
+                InstrumentCloseType::ContractExpired,
+                3.into(),
+                3.into(),
+            )),
+        ];
+        engine.add_data(data, None, true, true).unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+
+        let cache = cache.borrow();
+        assert!(
+            cache
+                .positions_open(None, Some(&id), None, None, None)
+                .is_empty(),
+            "the held fill's position is settled, not left open",
+        );
+        let closed = cache.positions_closed(None, Some(&id), None, None, None);
+        assert_eq!(closed.len(), 1);
+        let fills = &closed[0].events;
+        assert_eq!(fills.len(), 2);
+        assert_eq!(
+            (fills[0].last_px, fills[0].ts_event),
+            (Price::from("0.50"), UnixNanos::from(1)),
+            "the fill carries the venue instant, whenever the node learns of it",
+        );
+        assert_eq!(
+            (fills[1].last_px, fills[1].ts_event),
+            (Price::from("1.00"), UnixNanos::from(settled_ns)),
         );
     }
 
