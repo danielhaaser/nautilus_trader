@@ -43,16 +43,22 @@ static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 /// Sets the process's handler-error hook, replacing any earlier one. It is called on the
 /// dispatching thread after the error is logged, and must not itself dispatch to an actor.
 pub fn set_handler_error_hook(hook: impl Fn(&HandlerError<'_>) + Send + Sync + 'static) {
-    *HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    *HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
 }
 
 /// Clears the process's handler-error hook.
 pub fn clear_handler_error_hook() {
-    *HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 pub(crate) fn report(component: Option<ComponentId>, handler: &'static str, error: &anyhow::Error) {
-    let guard = HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(hook) = guard.as_ref() {
         hook(&HandlerError {
             component,

@@ -924,7 +924,14 @@ mod tests {
 
         for side in [OrderSide::Buy, OrderSide::Sell] {
             let initial = handle
-                .calculate_initial_margin_for_side(&instrument, side, quantity, price, dec!(1), None)
+                .calculate_initial_margin_for_side(
+                    &instrument,
+                    side,
+                    quantity,
+                    price,
+                    dec!(1),
+                    None,
+                )
                 .unwrap();
             let maintenance = handle
                 .calculate_maintenance_margin_for_side(
@@ -957,7 +964,14 @@ mod tests {
 
         for side in [OrderSide::Buy, OrderSide::Sell] {
             let initial_for_side = model
-                .calculate_initial_margin_for_side(&instrument, side, quantity, price, leverage, None)
+                .calculate_initial_margin_for_side(
+                    &instrument,
+                    side,
+                    quantity,
+                    price,
+                    leverage,
+                    None,
+                )
                 .unwrap();
             let maintenance_for_side = model
                 .calculate_maintenance_margin_for_side(
