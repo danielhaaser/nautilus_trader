@@ -365,7 +365,11 @@ impl SandboxExecutionClient {
         msgbus::subscribe_bars(bar_pattern, bar_handler.clone(), Some(10));
         msgbus::subscribe_any(status_pattern, status_handler.clone(), Some(10));
         msgbus::subscribe_instrument_close(close_pattern, close_handler.clone(), Some(10));
-        msgbus::subscribe_position_events(position_pattern, position_handler.clone(), Some(10));
+        // Below the portfolio's 10: the expired-instrument cleanup a position event can trigger
+        // purges the instrument from the cache, and the portfolio's update of a margin account
+        // reads it. At equal priority the router orders the two by handler id, which starts with
+        // the callback's address, so which ran first depended on the build.
+        msgbus::subscribe_position_events(position_pattern, position_handler.clone(), Some(9));
 
         *self.handlers.borrow_mut() = Some(RegisteredHandlers {
             deltas_pattern,
