@@ -91,6 +91,7 @@ use crate::{
     },
 };
 
+mod release_alerts;
 pub mod state;
 
 /// Represents commands with simulated network latency in a min-heap priority queue.
@@ -543,15 +544,24 @@ impl SimulatedExchange {
                 }),
             };
             let clock = Rc::clone(&self.clock);
-            let alert_prefix = format!("SimulatedExchange.event_release.{}.", self.id);
+            // One alert per release instant, under a name of a pool reused once each fired
+            // (`release_alerts`): a clock keeps every name's callback, and interns every name
+            let alerts = RefCell::new(release_alerts::ReleaseAlerts::new(format!(
+                "SimulatedExchange.event_release.{}.",
+                self.id
+            )));
             // Wakes the engine at the release instant: the engine settles the venues after every
             // timer, and settlement releases what is due (`process_commands`)
             let on_held: Rc<dyn Fn(UnixNanos)> = Rc::new(move |release: UnixNanos| {
-                let name = format!("{alert_prefix}{release}");
                 let mut clock = clock.borrow_mut();
-                if clock.next_time_ns(&name).is_some() {
-                    return;
-                }
+                let name = match alerts.borrow_mut().name_for(release, &*clock) {
+                    Ok(Some(name)) => name,
+                    Ok(None) => return,
+                    Err(e) => {
+                        log::error!("Failed to arm the event release alert at {release}: {e}");
+                        return;
+                    }
+                };
                 let noop: Rc<dyn Fn(TimeEvent)> = Rc::new(|_event: TimeEvent| {});
                 if let Err(e) =
                     clock.set_time_alert_ns(&name, release, Some(noop.into()), Some(true))
